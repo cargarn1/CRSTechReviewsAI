@@ -1,0 +1,232 @@
+// CRS Activity 510 Technical Review Platform Schema
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "sqlite"
+  url      = env("DATABASE_URL")
+}
+
+// ============================================
+// USER & AUTHENTICATION
+// ============================================
+
+model User {
+  id        String   @id @default(uuid())
+  email     String   @unique
+  name      String
+  role      String   @default("REVIEWER") // REVIEWER, CONTRACTOR, ADMIN, AUDITOR
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  reviews      Review[]
+  auditLogs    AuditLog[]
+  scoreChanges ScoreChange[]
+}
+
+// ============================================
+// COMMUNITY & SUBMISSIONS
+// ============================================
+
+model Community {
+  id           String   @id @default(uuid())
+  name         String
+  state        String
+  crsNumber    String?  @unique
+  currentClass Int?
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  submissions Submission[]
+}
+
+model Submission {
+  id            String   @id @default(uuid())
+  communityId   String
+  submissionDate DateTime @default(now())
+  cycleYear     Int
+  status        String   @default("PENDING") // PENDING, IN_REVIEW, AI_COMPLETE, HUMAN_REVIEW, APPROVED, REJECTED
+  notes         String?
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  community Community  @relation(fields: [communityId], references: [id])
+  documents Document[]
+  reviews   Review[]
+}
+
+// ============================================
+// DOCUMENTS
+// ============================================
+
+model Document {
+  id           String   @id @default(uuid())
+  submissionId String?
+  filename     String
+  originalName String
+  fileType     String   // PDF, DOCX, XLSX
+  fileSize     Int
+  filePath     String
+  documentType String   // HMP, PROGRESS_REPORT, ADOPTION_RESOLUTION, MEETING_MINUTES, APPENDIX, OTHER
+  pageCount    Int?
+  ocrProcessed Boolean  @default(false)
+  extractedText String? // Full extracted text for searching
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  submission Submission?     @relation(fields: [submissionId], references: [id])
+  sections   DocumentSection[]
+  evidence   Evidence[]
+}
+
+model DocumentSection {
+  id          String  @id @default(uuid())
+  documentId  String
+  sectionName String
+  startPage   Int
+  endPage     Int
+  content     String? // Extracted text content
+  
+  document Document @relation(fields: [documentId], references: [id])
+}
+
+// ============================================
+// CRS CRITERIA & RULES ENGINE
+// ============================================
+
+model CRSManualVersion {
+  id          String   @id @default(uuid())
+  version     String   @unique // "2013", "2017", "2025"
+  effectiveDate DateTime
+  isActive    Boolean  @default(true)
+  createdAt   DateTime @default(now())
+
+  criteria CRSCriterion[]
+  reviews  Review[]
+}
+
+model CRSCriterion {
+  id               String  @id @default(uuid())
+  manualVersionId  String
+  activity         Int     @default(510)
+  step             Int     // 1-10
+  subStep          String? // a, b, c, etc.
+  itemCode         String  // e.g., "510.a.1"
+  title            String
+  description      String
+  maxPoints        Int
+  isRequired       Boolean @default(false)
+  partialCreditAllowed Boolean @default(true)
+  scoringCap       Int?    // Maximum cap if applicable
+  dependencies     String? // JSON array of dependent criterion codes
+  evaluationGuidance String? // How to evaluate this criterion
+  documentationRequired String? // What documentation is needed
+  keywords         String? // JSON array of keywords to search for
+  
+  manualVersion CRSManualVersion @relation(fields: [manualVersionId], references: [id])
+  scores        CriterionScore[]
+}
+
+// ============================================
+// REVIEWS & SCORING
+// ============================================
+
+model Review {
+  id              String   @id @default(uuid())
+  submissionId    String
+  reviewerId      String?
+  manualVersionId String
+  status          String   @default("AI_PROCESSING") // AI_PROCESSING, AI_COMPLETE, HUMAN_REVIEW, APPROVED, REJECTED
+  totalScore      Int      @default(0)
+  maxPossibleScore Int     @default(0)
+  aiConfidence    Float?   // Overall AI confidence 0-1
+  aiProcessedAt   DateTime?
+  humanReviewedAt DateTime?
+  approvedAt      DateTime?
+  notes           String?
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  submission    Submission       @relation(fields: [submissionId], references: [id])
+  reviewer      User?            @relation(fields: [reviewerId], references: [id])
+  manualVersion CRSManualVersion @relation(fields: [manualVersionId], references: [id])
+  scores        CriterionScore[]
+  auditLogs     AuditLog[]
+}
+
+model CriterionScore {
+  id              String   @id @default(uuid())
+  reviewId        String
+  criterionId     String
+  pointsAwarded   Int      @default(0)
+  pointsPossible  Int
+  status          String   @default("PENDING") // NO_CREDIT, PARTIAL_CREDIT, FULL_CREDIT, PENDING
+  aiConfidence    Float?   // AI confidence for this specific score
+  aiJustification String?  // AI-generated explanation
+  humanJustification String? // Human reviewer notes
+  isOverridden    Boolean  @default(false)
+  originalAiScore Int?     // Preserved original AI score if overridden
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  review    Review       @relation(fields: [reviewId], references: [id])
+  criterion CRSCriterion @relation(fields: [criterionId], references: [id])
+  evidence  Evidence[]
+  changes   ScoreChange[]
+}
+
+// ============================================
+// EVIDENCE & CITATIONS
+// ============================================
+
+model Evidence {
+  id               String  @id @default(uuid())
+  criterionScoreId String
+  documentId       String
+  sectionReference String? // e.g., "Chapter 2"
+  pageStart        Int?
+  pageEnd          Int?
+  excerpt          String? // Verbatim text excerpt
+  confidence       Float?  // AI confidence for this evidence match
+  matchType        String? // EXACT, SEMANTIC, KEYWORD
+  
+  criterionScore CriterionScore @relation(fields: [criterionScoreId], references: [id])
+  document       Document       @relation(fields: [documentId], references: [id])
+}
+
+// ============================================
+// AUDIT & COMPLIANCE
+// ============================================
+
+model AuditLog {
+  id          String   @id @default(uuid())
+  reviewId    String?
+  userId      String?
+  action      String   // CREATED, SCORE_CHANGED, APPROVED, REJECTED, EXPORTED, etc.
+  entityType  String   // REVIEW, SCORE, DOCUMENT, etc.
+  entityId    String
+  oldValue    String?  // JSON of previous state
+  newValue    String?  // JSON of new state
+  ipAddress   String?
+  userAgent   String?
+  timestamp   DateTime @default(now())
+
+  review Review? @relation(fields: [reviewId], references: [id])
+  user   User?   @relation(fields: [userId], references: [id])
+}
+
+model ScoreChange {
+  id               String   @id @default(uuid())
+  criterionScoreId String
+  userId           String
+  previousScore    Int
+  newScore         Int
+  previousStatus   String
+  newStatus        String
+  reason           String
+  timestamp        DateTime @default(now())
+
+  criterionScore CriterionScore @relation(fields: [criterionScoreId], references: [id])
+  user           User           @relation(fields: [userId], references: [id])
+}
