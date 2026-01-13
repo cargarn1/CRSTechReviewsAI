@@ -1,51 +1,20 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { prisma } from '@/lib/prisma'
 import { CRS_510_CRITERIA_2025 } from '@/data/crs-510-criteria'
+import { performFullAIAnalysis, checkAIAvailability, CriterionAnalysis } from '@/lib/ai-analysis'
 
-// Helper function to create a deterministic hash from a string
-function hashString(str: string): number {
-  let hash = 0
-  for (let i = 0; i < str.length; i++) {
-    const char = str.charCodeAt(i)
-    hash = ((hash << 5) - hash) + char
-    hash = hash & hash
-  }
-  return Math.abs(hash)
-}
+// Fallback keyword-based analysis when OpenAI is not available
+async function performKeywordAnalysis(
+  documents: { id: string; extractedText: string | null; documentType: string }[]
+): Promise<CriterionAnalysis[]> {
+  const results: CriterionAnalysis[] = []
 
-// Simulated AI review function - DETERMINISTIC VERSION
-async function performAIReview(documents: { id: string; extractedText: string | null; documentType: string }[]) {
-  const results: {
-    criterionCode: string
-    pointsAwarded: number
-    pointsPossible: number
-    status: 'NO_CREDIT' | 'PARTIAL_CREDIT' | 'FULL_CREDIT'
-    confidence: number
-    justification: string
-    evidence: {
-      documentId: string
-      sectionReference: string
-      pageStart: number
-      pageEnd: number
-      excerpt: string
-      confidence: number
-    }[]
-  }[] = []
-
-  // Combine all document text for analysis
   const fullText = documents
     .map(d => d.extractedText || '')
     .join('\n\n')
     .toLowerCase()
 
-  // Create a hash of the full text for deterministic seeding
-  const textHash = hashString(fullText || 'empty')
-
   for (const criterion of CRS_510_CRITERIA_2025) {
-    // Create a unique seed for this criterion based on text and criterion code
-    const criterionSeed = hashString(criterion.itemCode + textHash.toString())
-    
-    // Simple keyword matching for demonstration
     const keywordMatches = criterion.keywords.filter(kw => 
       fullText.includes(kw.toLowerCase())
     )
@@ -74,8 +43,41 @@ async function performAIReview(documents: { id: string; extractedText: string | 
 
     confidence = Math.round(confidence * 100) / 100
 
-    const justification = generateJustification(criterion, keywordMatches, status)
-    const evidence = findEvidence(documents, criterion, keywordMatches, criterionSeed)
+    let justification: string
+    if (status === 'FULL_CREDIT') {
+      const matchList = keywordMatches.slice(0, 3).join(', ') || 'required elements'
+      justification = `The submitted documentation adequately addresses ${criterion.title}. Key elements found include references to: ${matchList}.`
+    } else if (status === 'PARTIAL_CREDIT') {
+      const foundList = keywordMatches.slice(0, 2).join(', ') || 'some elements'
+      const missingList = criterion.keywords.filter(k => !keywordMatches.includes(k)).slice(0, 2).join(', ')
+      justification = `Partial documentation found for ${criterion.title}. Found: ${foundList}. Missing: ${missingList}.`
+    } else {
+      const neededList = criterion.keywords.slice(0, 3).join(', ')
+      justification = `Insufficient documentation for ${criterion.title}. Required: ${neededList}.`
+    }
+
+    const evidence: CriterionAnalysis['evidence'] = []
+    for (const doc of documents) {
+      if (!doc.extractedText) continue
+      const text = doc.extractedText.toLowerCase()
+      
+      for (const match of keywordMatches.slice(0, 2)) {
+        const index = text.indexOf(match.toLowerCase())
+        if (index !== -1) {
+          const start = Math.max(0, index - 100)
+          const end = Math.min(text.length, index + match.length + 100)
+          const excerpt = doc.extractedText.substring(start, end)
+          const pageEstimate = Math.floor((index / doc.extractedText.length) * 100) + 1
+          
+          evidence.push({
+            excerpt: `...${excerpt}...`,
+            pageEstimate,
+            relevance: `Contains keyword: "${match}"`,
+            documentId: doc.id
+          })
+        }
+      }
+    }
 
     results.push({
       criterionCode: criterion.itemCode,
@@ -84,90 +86,11 @@ async function performAIReview(documents: { id: string; extractedText: string | 
       status,
       confidence,
       justification,
-      evidence
+      evidence: evidence.slice(0, 3)
     })
   }
 
   return results
-}
-
-function generateJustification(
-  criterion: typeof CRS_510_CRITERIA_2025[0],
-  matches: string[],
-  status: string
-): string {
-  if (status === 'FULL_CREDIT') {
-    const matchList = matches.slice(0, 3).join(', ') || 'required elements'
-    return `The submitted documentation adequately addresses ${criterion.title}. Key elements found include references to: ${matchList}. The plan meets the requirements outlined in the CRS Coordinator's Manual for this criterion.`
-  } else if (status === 'PARTIAL_CREDIT') {
-    const foundList = matches.slice(0, 2).join(', ') || 'some elements'
-    const missingList = criterion.keywords.filter(k => !matches.includes(k)).slice(0, 2).join(', ') || 'additional documentation'
-    return `The documentation partially addresses ${criterion.title}. Some required elements were found (${foundList}), but the following areas need strengthening: ${missingList}. Partial credit is recommended.`
-  } else {
-    const neededList = criterion.keywords.slice(0, 3).join(', ')
-    return `Insufficient documentation found for ${criterion.title}. The plan should include clear evidence of: ${neededList}. No credit is recommended until additional documentation is provided.`
-  }
-}
-
-function findEvidence(
-  documents: { id: string; extractedText: string | null; documentType: string }[],
-  criterion: typeof CRS_510_CRITERIA_2025[0],
-  matches: string[],
-  seed: number
-): {
-  documentId: string
-  sectionReference: string
-  pageStart: number
-  pageEnd: number
-  excerpt: string
-  confidence: number
-}[] {
-  const evidence: {
-    documentId: string
-    sectionReference: string
-    pageStart: number
-    pageEnd: number
-    excerpt: string
-    confidence: number
-  }[] = []
-
-  for (const doc of documents) {
-    if (!doc.extractedText) continue
-    
-    const text = doc.extractedText.toLowerCase()
-    
-    for (const match of matches.slice(0, 2)) {
-      const index = text.indexOf(match.toLowerCase())
-      if (index !== -1) {
-        const start = Math.max(0, index - 100)
-        const end = Math.min(text.length, index + match.length + 100)
-        const excerpt = doc.extractedText.substring(start, end)
-        
-        const docLength = doc.extractedText.length
-        const positionRatio = index / docLength
-        const basePage = Math.floor(positionRatio * 100) + 1
-        
-        const pageStart = Math.max(1, basePage + criterion.step)
-        const pageEnd = pageStart + 1
-        
-        const matchConfidence = 0.70 + (match.length / 50) * 0.25
-        const roundedConfidence = Math.round(Math.min(0.95, matchConfidence) * 100) / 100
-        
-        evidence.push({
-          documentId: doc.id,
-          sectionReference: doc.documentType === 'HMP' ? 'Hazard Mitigation Plan' : 
-                          doc.documentType === 'PROGRESS_REPORT' ? 'Progress Report' :
-                          doc.documentType,
-          pageStart,
-          pageEnd,
-          excerpt: `...${excerpt}...`,
-          confidence: roundedConfidence
-        })
-      }
-    }
-  }
-
-  return evidence.slice(0, 3)
 }
 
 // Re-run AI review on an existing review
@@ -219,14 +142,36 @@ export async function POST(request: NextRequest) {
       where: { manualVersionId: review.manualVersionId }
     })
 
-    // Perform AI review with actual extracted text
-    const aiResults = await performAIReview(
-      review.submission.documents.map(d => ({
-        id: d.id,
-        extractedText: d.extractedText,
-        documentType: d.documentType
-      }))
-    )
+    // Check if OpenAI is available
+    const aiStatus = await checkAIAvailability()
+    
+    let aiResults: CriterionAnalysis[]
+    let analysisMethod: string
+
+    if (aiStatus.available) {
+      console.log('Re-running analysis with OpenAI...')
+      analysisMethod = 'AI_SEMANTIC'
+      
+      aiResults = await performFullAIAnalysis(
+        review.submission.documents.map(d => ({
+          id: d.id,
+          extractedText: d.extractedText,
+          documentType: d.documentType,
+          originalName: d.originalName
+        }))
+      )
+    } else {
+      console.log(`OpenAI not available (${aiStatus.error}), using keyword analysis...`)
+      analysisMethod = 'KEYWORD'
+      
+      aiResults = await performKeywordAnalysis(
+        review.submission.documents.map(d => ({
+          id: d.id,
+          extractedText: d.extractedText,
+          documentType: d.documentType
+        }))
+      )
+    }
 
     // Create criterion scores
     let totalScore = 0
@@ -254,13 +199,13 @@ export async function POST(request: NextRequest) {
         await prisma.evidence.create({
           data: {
             criterionScoreId: score.id,
-            documentId: ev.documentId,
-            sectionReference: ev.sectionReference,
-            pageStart: ev.pageStart,
-            pageEnd: ev.pageEnd,
+            documentId: ev.documentId || review.submission.documents[0]?.id,
+            sectionReference: ev.relevance,
+            pageStart: ev.pageEstimate,
+            pageEnd: ev.pageEstimate + 1,
             excerpt: ev.excerpt,
-            confidence: ev.confidence,
-            matchType: 'KEYWORD'
+            confidence: result.confidence,
+            matchType: analysisMethod
           }
         })
       }
@@ -279,7 +224,10 @@ export async function POST(request: NextRequest) {
         totalScore,
         maxPossibleScore: maxScore,
         aiConfidence: avgConfidence,
-        aiProcessedAt: new Date()
+        aiProcessedAt: new Date(),
+        notes: aiStatus.available 
+          ? 'Re-analysis performed using OpenAI GPT-4' 
+          : `Re-analysis performed using keyword matching (${aiStatus.error})`
       },
       include: {
         submission: {
@@ -300,7 +248,11 @@ export async function POST(request: NextRequest) {
       }
     })
 
-    return NextResponse.json(updatedReview)
+    return NextResponse.json({
+      ...updatedReview,
+      analysisMethod: aiStatus.available ? 'openai' : 'keyword',
+      aiAvailable: aiStatus.available
+    })
   } catch (error) {
     console.error('Error re-running AI review:', error)
     return NextResponse.json(
